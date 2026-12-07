@@ -143,6 +143,7 @@ SOFT_NON_REPORT_TITLE_TOKENS = (
 )
 
 OFFICIAL_SECONDARY_TOKENS = (
+    "reguliuojamos rinkos akcijos", "regulated market shares",
     "oficial", "official", "main list", "baltic main", "pagrind", "papild", "secondary", "additional",
 )
 FIRST_NORTH_EQUITY_TOKENS = (
