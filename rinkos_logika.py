@@ -39,7 +39,7 @@ from selenium.webdriver.support import expected_conditions as EC
 NASDAQ_NEWS_URL = "https://nasdaqbaltic.com/statistics/lt/news"
 
 SEGMENTAI = {
-    "Akcijos": ["Baltijos Papildomasis sąrašas", "Baltijos Oficialusis sąrašas"],
+    "Akcijos": ["Baltijos Papildomasis sąrašas", "Baltijos Oficialusis sąrašas", "Reguliuojamos rinkos akcijos"],
     "Obligacijos": ["Baltijos skolos VP sąrašas"],
 }
 
@@ -1438,7 +1438,9 @@ def generate_report(excel_file, filename: str, start_date: date = None, end_date
     if progress:
         progress("Formuojamos akcijų, obligacijų ir First North lentelės...")
 
-    df_akcijos = df[df["Sąrašas/segmentas"].isin(SEGMENTAI["Akcijos"])].copy()
+    segmentai = df["Sąrašas/segmentas"].fillna("").astype(str).str.strip().str.casefold()
+    akciju_segmentai = {s.casefold() for s in SEGMENTAI["Akcijos"]}
+    df_akcijos = df[segmentai.isin(akciju_segmentai)].copy()
     df_obligacijos = df[df["Sąrašas/segmentas"].isin(SEGMENTAI["Obligacijos"])].copy()
 
     # Visose pagrindinėse lentelėse rodome CRIB ir Nasdaq Baltic pranešimus.
