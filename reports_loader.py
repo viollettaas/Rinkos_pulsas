@@ -57,6 +57,8 @@ SUPPORTED_FILE_EXTENSIONS = {".pdf", ".zip", ".xhtml", ".html", ".htm", ".xml", 
 REPORT_FILE_EXTENSIONS = {".pdf", ".xhtml", ".html", ".htm", ".xml", ".xbrl"}
 
 OFFICIAL_SEGMENT_TOKENS = (
+    "reguliuojamos rinkos akcijos",
+    "regulated market shares",
     "official",
     "oficial",
     "baltic main list",
