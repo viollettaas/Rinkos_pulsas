@@ -12,6 +12,7 @@ import urllib3
 from bs4 import BeautifulSoup
 from supabase_cache import load_news_df
 from issuer_cache import load_issuer_df
+import obligaciju_db as bdb
 
 ISIN_RE = re.compile(r'\b(?:LT|XS)[A-Z0-9]{10}\b', re.I)
 
@@ -67,9 +68,6 @@ TERM_LABELS = {
     'ispirkimo data': 'Išpirkimo terminas',
     'atkarpa': 'Palūkanos',
     'kitos atkarpos mokejimo data': 'Kitas atkarpos mokėjimas',
-    'isregistravimo data': 'Išregistravimo data',
-    'paskutine prekybos diena': 'Paskutinė prekybos diena',
-    'delistingavimo data': 'Išregistravimo data',
 }
 
 
@@ -133,6 +131,9 @@ def _terms_from_html(html, url):
         qty, nom = _parse_amount(raw['Kiekis, vnt']), _parse_amount(raw['Nominalas'])
         if qty and nom:
             out['Suma'] = qty * nom
+    for key in ('Kiekis, vnt', 'Nominalas'):
+        if key in raw:
+            out[key] = _parse_amount(raw[key])
     if 'Palūkanos' in raw:
         rate = _parse_amount(raw['Palūkanos'])
         out['Palūkanos'] = f'{rate:g} %' if rate is not None else raw['Palūkanos']
@@ -195,30 +196,131 @@ _TERMS_CACHE = {}
 _TERMS_TTL_SEC = 12 * 3600
 
 
-def load_bond_terms(isins, use_selenium_fallback=True):
-    """Grąžina ({isin: sąlygos}, {isin: klaida})."""
+DB_REFRESH_SEC = 24 * 3600   # kas kiek laiko emisijos sąlygos iš naujo tikrinamos Nasdaq
+
+
+def load_bond_terms(isins, db_issues=None, use_selenium_fallback=True, force=False):
+    """Emisijų sąlygos: pirmiausia iš Supabase (jei šviežios), kitaip iš Nasdaq ir įrašoma į Supabase.
+
+    Grąžina (sąlygos {isin: dict}, klaidos {isin: tekstas}, db_klaida).
+    Jei Nasdaq nepasiekiamas, naudojami paskutiniai DB duomenys.
+    """
     now = time.time()
+    db_issues = db_issues or {}
     isins = sorted(set(isins))
-    terms = {i: _TERMS_CACHE[i][1] for i in isins if i in _TERMS_CACHE and now - _TERMS_CACHE[i][0] < _TERMS_TTL_SEC}
+    terms, errors = {}, {}
+    for i in isins:
+        if force:
+            break
+        if i in _TERMS_CACHE and now - _TERMS_CACHE[i][0] < _TERMS_TTL_SEC:
+            terms[i] = _TERMS_CACHE[i][1]
+            continue
+        row = db_issues.get(i) or {}
+        fetched = pd.to_datetime(row.get('terms_fetched_at'), errors='coerce', utc=True)
+        if pd.notna(fetched) and (pd.Timestamp.now(tz='UTC') - fetched).total_seconds() < DB_REFRESH_SEC:
+            terms[i] = bdb.db_row_to_terms(row)
+            _TERMS_CACHE[i] = (now, terms[i])
     todo = [i for i in isins if i not in terms]
-    errors = {}
+    fresh = {}
     if todo:
         with ThreadPoolExecutor(max_workers=6) as pool:
             for isin, (t, err) in zip(todo, pool.map(fetch_bond_terms, todo)):
                 if t:
-                    terms[isin] = t
-                    _TERMS_CACHE[isin] = (now, t)
+                    fresh[isin] = t
                 else:
                     errors[isin] = err
     if errors and use_selenium_fallback:
         sel_terms, sel_errors = fetch_bond_terms_selenium(list(errors))
         for isin, t in sel_terms.items():
-            terms[isin] = t
-            _TERMS_CACHE[isin] = (now, t)
+            fresh[isin] = t
             errors.pop(isin, None)
         for isin, err in sel_errors.items():
             errors[isin] = errors[isin] + ' | ' + err
-    return terms, errors
+    for isin, t in fresh.items():
+        terms[isin] = t
+        _TERMS_CACHE[isin] = (now, t)
+    db_error = bdb.save_bond_terms(fresh) if fresh else ''
+    # Nasdaq nepavyko – imame senesnius DB duomenis, jei jų yra
+    for isin in list(errors):
+        row = db_issues.get(isin)
+        if row and row.get('terms_fetched_at'):
+            terms[isin] = bdb.db_row_to_terms(row)
+            errors[isin] += f" (naudojami DB duomenys nuo {str(row['terms_fetched_at'])[:10]})"
+    return terms, errors, db_error
+
+
+# ------------------------------------------------------------
+# Nasdaq CSD (Lietuva): išregistravimo data ir statusas
+# https://nasdaqcsd.com/statistics/lithuania/en/security/<ISIN>
+# ------------------------------------------------------------
+NASDAQ_CSD_URL = 'https://nasdaqcsd.com/statistics/lithuania/en/security/{isin}'
+CSD_REFRESH_SEC = 24 * 3600
+_CSD_CACHE = {}
+
+
+def parse_csd_html(html):
+    """Ištraukia 'Security name', 'Issuer', 'Deregistration date' iš CSD puslapio teksto."""
+    strings = list(BeautifulSoup(html or '', 'html.parser').stripped_strings)
+    values = {}
+    for idx, txt in enumerate(strings[:-1]):
+        if txt in ('Security name', 'Issuer', 'Deregistration date', 'Maturity', 'ISIN') and txt not in values:
+            values[txt] = strings[idx + 1]
+    if not values.get('ISIN') and not values.get('Security name'):
+        return None
+    name = values.get('Security name', '')
+    return {'Išregistravimo data': pd.to_datetime(values.get('Deregistration date'), errors='coerce'),
+            'CSD statusas': 'Neaktyvus' if re.search(r'\(\s*inactive\s*\)', name, re.I) else 'Aktyvus',
+            'CSD emitentas': values.get('Issuer') or None}
+
+
+def fetch_csd_info(isin):
+    url = NASDAQ_CSD_URL.format(isin=isin)
+    try:
+        r = requests.get(url, headers=_HTTP_HEADERS, timeout=25)
+    except Exception as exc:
+        return None, f'CSD: {type(exc).__name__}'
+    if r.status_code != 200:
+        return None, f'CSD: HTTP {r.status_code}'
+    info = parse_csd_html(r.text)
+    return (info, '') if info else (None, 'CSD: duomenų puslapyje nerasta')
+
+
+def load_csd_info(isins, db_issues=None, force=False):
+    """Tik LT ISIN (Lietuvos CSD). Neaktyvios emisijos iš naujo nebetikrinamos.
+
+    Grąžina (info {isin: dict}, klaidos {isin: tekstas}, db_klaida).
+    """
+    now = time.time()
+    db_issues = db_issues or {}
+    info, errors, todo = {}, {}, []
+    for i in sorted({x for x in isins if str(x).startswith('LT')}):
+        if not force and i in _CSD_CACHE and now - _CSD_CACHE[i][0] < CSD_REFRESH_SEC:
+            info[i] = _CSD_CACHE[i][1]
+            continue
+        cached = bdb.db_row_to_csd(db_issues.get(i))
+        fetched = pd.to_datetime((db_issues.get(i) or {}).get('csd_fetched_at'), errors='coerce', utc=True)
+        fresh = pd.notna(fetched) and (pd.Timestamp.now(tz='UTC') - fetched).total_seconds() < CSD_REFRESH_SEC
+        if cached and not force and (fresh or cached.get('CSD statusas') == 'Neaktyvus'):
+            info[i] = cached
+            _CSD_CACHE[i] = (now, cached)
+        else:
+            todo.append(i)
+    fetched_now = {}
+    if todo:
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            for isin, (res, err) in zip(todo, pool.map(fetch_csd_info, todo)):
+                if res:
+                    fetched_now[isin] = res
+                else:
+                    errors[isin] = err
+                    cached = bdb.db_row_to_csd(db_issues.get(isin))
+                    if cached:
+                        info[isin] = cached
+    for isin, res in fetched_now.items():
+        info[isin] = res
+        _CSD_CACHE[isin] = (now, res)
+    db_error = bdb.save_csd_info(fetched_now) if fetched_now else ''
+    return info, errors, db_error
 
 
 # ------------------------------------------------------------
@@ -342,6 +444,39 @@ def status_for_categories(cats):
     return STATUS_TEXT['⚪']
 
 
+MANUAL_MARK = ' ✍️'
+WARNING_MARK = '❗ '
+REDEMPTION_CATEGORIES = {'Pranešimas apie išpirkimą', 'Pranešimas apie išankstinį išpirkimą', 'Išpirkimas įvykdytas',
+                         'Termino / sąlygų pakeitimas', 'Neįvykdytas / pradelstas mokėjimas', 'Galimi mokėjimo sunkumai'}
+WARN_DAYS_BEFORE = 30     # įspėti, kai iki išpirkimo liko tiek dienų ir pranešimo nėra
+WARN_DAYS_AFTER = 180     # įspėti dar tiek dienų po išpirkimo termino
+
+
+def event_key(e):
+    return e.get('url') or f"{e['date'].strftime('%Y-%m-%d') if pd.notna(e.get('date')) else '?'}|{e.get('title', '')[:200]}"
+
+
+def maturity_warning(maturity, events, status, today=None):
+    """Įspėjimas, kai išpirkimas artėja / suėjo, o pranešimo apie išpirkimą nėra."""
+    today = today or pd.Timestamp(date.today())
+    maturity = pd.to_datetime(maturity, errors='coerce')
+    if pd.isna(maturity) or str(status).startswith('🟢'):
+        return ''
+    days = (maturity.normalize() - today.normalize()).days
+    if days > WARN_DAYS_BEFORE or days < -WARN_DAYS_AFTER:
+        return ''
+    window_start = maturity - pd.Timedelta(days=120)
+    has_notice = any(e['category'] in REDEMPTION_CATEGORIES and pd.notna(e['date']) and e['date'] >= window_start
+                     for e in events)
+    if has_notice:
+        return ''
+    if days < 0:
+        return f'Išpirkimo terminas suėjo {maturity:%Y-%m-%d} ({-days} d.), pranešimo apie išpirkimą nėra'
+    if days == 0:
+        return 'Išpirkimo terminas šiandien, pranešimo apie išpirkimą nėra'
+    return f'Išpirkimas po {days} d. ({maturity:%Y-%m-%d}), pranešimo apie išpirkimą nėra'
+
+
 def _status_color(status, excel=False):
     for emoji, _, _, css, xls in STATUS_LEGEND:
         if str(status).startswith(emoji):
@@ -455,8 +590,8 @@ def to_excel_bytes(table):
             cell.font = Font(bold=True, color='FFFFFF')
             cell.fill = header_fill
             cell.alignment = Alignment(wrap_text=True, vertical='center')
-        widths = {'Emitentas': 32, 'Emisija': 34, 'ISIN': 15, 'Galioja': 9, 'Sąrašas': 20, 'Suma': 16, 'Palūkanos': 11,
-                  'Išpirkimo terminas': 13, 'Išregistravimo data': 13, 'Kitas atkarpos mokėjimas': 13,
+        widths = {'Įspėjimas': 45, 'Rankinė pastaba': 35, 'Emitentas': 32, 'Emisija': 34, 'ISIN': 15, 'Galioja': 9, 'Sąrašas': 20, 'Suma': 16, 'Palūkanos': 11,
+                  'Išpirkimo terminas': 13, 'Išregistravimo data': 13, 'Kitas atkarpos mokėjimas': 13, 'CSD statusas': 12,
                   'Kategorija': 40, 'Įvykiai (naujausi pirmiausia)': 80, 'Statusas': 28, 'Įvykių skaičius': 10}
         for idx, col in enumerate(df.columns, start=1):
             letter = get_column_letter(idx)
@@ -508,11 +643,33 @@ def render_bonds_page(report_result=None):
                                help='LT ISIN ir XS emisijos, kurių pagrindinė rinka Vilnius. Išjungus rodomos ir Rygos bei Talino emisijos.')
     show_gov = f3.checkbox('Rodyti Vyriausybės obligacijas', value=False)
 
+    # 0) Supabase: išsaugotos emisijos, rankiniai statusai, atsieti pranešimai
+    db_issues, db_err = bdb.load_bond_issues()
+    overrides, ovr_err = bdb.load_status_overrides()
+    exclusions, exc_err = bdb.load_event_exclusions()
+    db_errors = [e for e in dict.fromkeys([db_err, ovr_err, exc_err]) if e]
+    if db_errors:
+        st.warning('Supabase obligacijų lentelės nepasiekiamos – duomenys nebus išsaugoti, rankinis statusas neveiks.\n\n'
+                   + '\n\n'.join(db_errors))
+
     # 1) Nasdaq Baltic obligacijų sąrašas (visos šiuo metu listinguojamos emisijos)
     with st.spinner('Nuskaitomas Nasdaq Baltic obligacijų sąrašas...'):
         nasdaq_list, list_error = load_nasdaq_bond_list()
+    if not nasdaq_list.empty and not db_err and st.session_state.get('_bond_list_saved_ts') != _BOND_LIST_CACHE['ts']:
+        save_err = bdb.save_bond_list(nasdaq_list)
+        if save_err:
+            st.warning(save_err)
+        else:
+            st.session_state['_bond_list_saved_ts'] = _BOND_LIST_CACHE['ts']
+            db_issues, _ = bdb.load_bond_issues()
     if list_error:
-        st.warning(f'Nasdaq obligacijų sąrašo gauti nepavyko ({list_error}); rodomos tik market_issuers emisijos.')
+        if db_issues:
+            st.warning(f'Nasdaq obligacijų sąrašo gauti nepavyko ({list_error}); naudojamas Supabase išsaugotas sąrašas.')
+            nasdaq_list = pd.DataFrame([{'ISIN': i, 'Emisija': r.get('bond_name') or '', 'Trumpinys': r.get('ticker') or '',
+                                         'Emitentas': r.get('issuer') or '', 'Sąrašas': r.get('list_section') or ''}
+                                        for i, r in db_issues.items() if r.get('last_seen_in_list_at')])
+        else:
+            st.warning(f'Nasdaq obligacijų sąrašo gauti nepavyko ({list_error}); rodomos tik market_issuers emisijos.')
 
     # 2) market_issuers – pilni emitentų pavadinimai ir jau išbrauktos emisijos
     try:
@@ -521,6 +678,8 @@ def render_bonds_page(report_result=None):
     except Exception as exc:
         st.warning(f"Nepavyko nuskaityti Supabase market_issuers: {exc}")
         db_bonds = pd.DataFrame(columns=['ISIN', 'Emitentas'])
+    if db_bonds.empty:
+        db_bonds = pd.DataFrame(columns=['ISIN', 'Emitentas', 'Suma', 'Palūkanos', 'Išpirkimo terminas', 'Išregistravimo data'])
 
     if not nasdaq_list.empty:
         bonds = nasdaq_list.copy()
@@ -534,12 +693,18 @@ def render_bonds_page(report_result=None):
             bonds['Emitentas'] = [db_names.get(i) if pd.notna(db_names.get(i)) and str(db_names.get(i)).strip() else e
                                   for i, e in zip(bonds['ISIN'], bonds['Emitentas'])]
         # emisijos iš DB, kurių nebėra Nasdaq sąraše (išpirktos / išbrauktos)
-        extra = db_bonds[~db_bonds['ISIN'].isin(nasdaq_list['ISIN'])].copy()
+        hist = pd.DataFrame([{'ISIN': i, 'Emitentas': r.get('issuer') or '', 'Emisija': r.get('bond_name') or '',
+                              'Sąrašas_db': r.get('list_section') or ''} for i, r in db_issues.items()],
+                            columns=['ISIN', 'Emitentas', 'Emisija', 'Sąrašas_db'])
+        if not show_gov:
+            hist = hist[hist['Sąrašas_db'] != 'Vyriausybės obligacijos']
+        extra = pd.concat([db_bonds[['ISIN', 'Emitentas']], hist[['ISIN', 'Emitentas', 'Emisija']]], ignore_index=True)
+        extra = extra[~extra['ISIN'].isin(nasdaq_list['ISIN'])].drop_duplicates('ISIN', keep='last').copy()
         if only_vilnius and not extra.empty:
             extra = extra[extra['ISIN'].str[:2].isin(['LT', 'XS'])]
         if not extra.empty:
             extra['Sąrašas'] = 'Nebėra Nasdaq sąraše'
-            extra['Emisija'] = ''
+            extra['Emisija'] = extra['Emisija'].fillna('') if 'Emisija' in extra.columns else ''
             bonds = pd.concat([bonds, extra[['ISIN', 'Emitentas', 'Emisija', 'Sąrašas']]], ignore_index=True)
     else:
         bonds = db_bonds.copy()
@@ -558,17 +723,36 @@ def render_bonds_page(report_result=None):
         st.warning(f'CRIB duomenų nepavyko gauti: {exc}')
         news = pd.DataFrame()
     with st.spinner('Nuskaitomos emisijų sąlygos iš Nasdaq Baltic...'):
-        terms, term_errors = load_bond_terms(tuple(bonds['ISIN']))
+        terms, term_errors, terms_db_err = load_bond_terms(tuple(bonds['ISIN']), db_issues=db_issues,
+                                                           force=st.session_state.pop('_force_bond_refresh', False))
+    if terms_db_err:
+        st.warning(f'Emisijų duomenų į Supabase įrašyti nepavyko: {terms_db_err}')
+    with st.spinner('Tikrinama Nasdaq CSD (išregistravimo datos)...'):
+        csd, csd_errors, csd_db_err = load_csd_info(tuple(bonds['ISIN']), db_issues=db_issues,
+                                                    force=st.session_state.pop('_force_csd_refresh', False))
+    if csd_db_err:
+        st.warning(f'Nasdaq CSD duomenų į Supabase įrašyti nepavyko: {csd_db_err}')
     with st.expander(f'Nasdaq emisijų duomenys: gauta {len(terms)} iš {len(bonds)}' + (f', nepavyko {len(term_errors)}' if term_errors else ''), expanded=bool(term_errors) and not terms):
         if term_errors:
             st.dataframe(pd.DataFrame([{'ISIN': k, 'Priežastis': v} for k, v in sorted(term_errors.items())]), hide_index=True, use_container_width=True)
+        csd_total = sum(1 for i in bonds['ISIN'] if str(i).startswith('LT'))
+        st.caption(f'Nasdaq CSD (išregistravimo datos, tik LT ISIN): gauta {len(csd)} iš {csd_total}'
+                   + (f', nepavyko {len(csd_errors)}' if csd_errors else '') + '.')
+        if csd_errors:
+            st.dataframe(pd.DataFrame([{'ISIN': k, 'Priežastis': v} for k, v in sorted(csd_errors.items())]), hide_index=True, use_container_width=True)
+        st.caption(f'Duomenys saugomi Supabase lentelėje bond_issues ir iš Nasdaq atnaujinami kas {DB_REFRESH_SEC // 3600} val.')
         if st.button('Nuskaityti Nasdaq duomenis iš naujo'):
             _TERMS_CACHE.clear()
+            _BOND_LIST_CACHE.update(ts=0, df=None)
+            st.session_state['_force_bond_refresh'] = True
+            st.session_state['_force_csd_refresh'] = True
+            _CSD_CACHE.clear()
             st.rerun()
     if only_vilnius:
         keep = [not (i.startswith('XS') and (terms.get(i) or {}).get('Rinka') not in (None, 'Vilnius')) for i in bonds['ISIN']]
         bonds = bonds[keep].reset_index(drop=True)
-    events = link_events(bonds, news)
+    raw_events = link_events(bonds, news)
+    events = {i: [e for e in evs if (i, event_key(e)) not in exclusions] for i, evs in raw_events.items()}
     rows = []
     for _, b in bonds.iterrows():
         isin = b['ISIN']
@@ -578,11 +762,19 @@ def render_bonds_page(report_result=None):
             continue
         relevant = all_ev if mode == 'Dabartinė būklė' else selected
         cats = [e['category'] for e in relevant]
-        status = status_for_categories(cats)
+        auto_status = status_for_categories(cats)
+        manual = overrides.get(isin)
+        status = (manual['status'] + MANUAL_MARK) if manual and manual.get('status') else auto_status
         extracted_amount = next((e['amount'] for e in all_ev if e.get('amount') is not None), None)
         extracted_interest = next((e['interest'] for e in all_ev if e.get('interest')), None)
         history = '\n'.join(f"{e['date'].strftime('%Y-%m-%d') if pd.notna(e['date']) else '?'} | {e['category']} | {e['title']} | {e['url']}" for e in selected)
         t = terms.get(isin) or {}
+        c = csd.get(isin) or {}
+        dereg_value = c.get('Išregistravimo data')
+        dereg_value = None if dereg_value is None or pd.isna(dereg_value) else dereg_value
+        maturity_value = t.get('Išpirkimo terminas') if t.get('Išpirkimo terminas') is not None else (b['Išpirkimo terminas'] if pd.notna(b['Išpirkimo terminas']) else None)
+        warning = '' if dereg_value is not None else maturity_warning(maturity_value, all_ev, status)
+        bond_title = b.get('Emisija') or ''
 
         def pick(*values):
             for v in values:
@@ -591,17 +783,22 @@ def render_bonds_page(report_result=None):
             return None
 
         # Prioritetas: Nasdaq instrumento puslapis -> market_issuers -> CRIB tekstas
-        rows.append({'Emitentas': b['Emitentas'], 'Emisija': b.get('Emisija') or '', 'ISIN': isin,
+        rows.append({'Emitentas': b['Emitentas'],
+                     'Emisija': (WARNING_MARK + (bond_title or str(b['Emitentas'] or ''))) if warning else bond_title,
+                     'ISIN': isin,
                      'Sąrašas': b.get('Sąrašas') or '',
                      'Suma': pick(t.get('Suma'), b['Suma'] if pd.notna(b['Suma']) else None, extracted_amount),
                      'Palūkanos': pick(t.get('Palūkanos'), b['Palūkanos'] if pd.notna(b['Palūkanos']) else None, extracted_interest),
                      'Išpirkimo terminas': pick(t.get('Išpirkimo terminas'), b['Išpirkimo terminas'] if pd.notna(b['Išpirkimo terminas']) else None),
-                     'Išregistravimo data': pick(t.get('Išregistravimo data'), t.get('Paskutinė prekybos diena'),
-                                                 b['Išregistravimo data'] if pd.notna(b['Išregistravimo data']) else None),
+                     'Išregistravimo data': pick(dereg_value, b['Išregistravimo data'] if pd.notna(b['Išregistravimo data']) else None),
+                     'CSD statusas': c.get('CSD statusas') or '',
                      'Kitas atkarpos mokėjimas': t.get('Kitas atkarpos mokėjimas'),
                      'Kategorija': ', '.join(dict.fromkeys(e['category'] for e in selected)),
                      'Įvykiai (naujausi pirmiausia)': history, 'Statusas': status,
-                     'Įvykių skaičius': len(selected)})
+                     'Įspėjimas': warning,
+                     'Rankinė pastaba': (manual.get('note') or '') if manual else '',
+                     'Įvykių skaičius': len(selected),
+                     '_auto_status': auto_status, '_bond_title': bond_title})
     table = pd.DataFrame(rows)
     if table.empty:
         st.info('Pasirinktais metais susietų emisijų įvykių nerasta.')
@@ -615,6 +812,8 @@ def render_bonds_page(report_result=None):
     maturity = pd.to_datetime(table['Išpirkimo terminas'], errors='coerce')
     dereg = pd.to_datetime(table['Išregistravimo data'], errors='coerce')
     active = ((table['Sąrašas'] != 'Nebėra Nasdaq sąraše')
+              & ~table['Statusas'].astype(str).str.startswith('🟢')
+              & (table['CSD statusas'] != 'Neaktyvus')
               & (maturity.isna() | (maturity >= today))
               & (dereg.isna() | (dereg >= today)))
     table.insert(table.columns.get_loc('ISIN') + 1, 'Galioja', active.map({True: 'Taip', False: 'Ne'}))
@@ -627,11 +826,13 @@ def render_bonds_page(report_result=None):
     m2.metric('Emisijų', len(table))
     m3.metric('Emitentų su galiojančiomis emisijomis', issuer_count(table[active]))
     m4.metric('Galiojančių emisijų', int(active.sum()))
-    n1, n2, n3 = st.columns(3)
+    n1, n2, n3, n4 = st.columns(4)
     n1.metric('Emisijų su įvykiais', int((table['Įvykių skaičius'] > 0).sum()))
     n2.metric('Neįvykdymo / sunkumų signalai', int(table['Statusas'].str.startswith(('🔴', '🟠')).sum()))
-    n3.metric('Patvirtinti išpirkimai / neįvykdymai', 'Nėra patikimo patvirtinimo')
-    st.caption('Galiojanti emisija – esanti Nasdaq Baltic sąraše, kurios išpirkimo terminas dar nesuėjęs. Skaičiai atitinka lentelę su pritaikytais filtrais ir paieška. Įvykių skaičiai rodo tik susietus CRIB signalus; patvirtinti išpirkimai ir neįvykdymai neskaičiuojami be papildomo šaltinio patikros.')
+    n3.metric('❗ Išpirkimas be pranešimo', int((table['Įspėjimas'] != '').sum()),
+              help=f'Išpirkimo terminas po ≤{WARN_DAYS_BEFORE} d. arba jau suėjęs (iki {WARN_DAYS_AFTER} d.), o pranešimo apie išpirkimą nerasta.')
+    n4.metric('Rankiniu būdu pakeisti statusai ✍️', int(table['Statusas'].str.endswith(MANUAL_MARK).sum()))
+    st.caption('❗ prie emisijos pavadinimo – išpirkimas artėja arba suėjo, bet pranešimo apie išpirkimą nėra. ✍️ prie statuso – statusas nustatytas rankiniu būdu. Galiojanti emisija – esanti Nasdaq Baltic sąraše, kurios išpirkimo terminas dar nesuėjęs, kuri neišregistruota Nasdaq CSD ir nepažymėta kaip išpirkta. Išregistravimo data ir CSD statusas imami iš Nasdaq CSD (tik LT ISIN). Skaičiai atitinka lentelę su pritaikytais filtrais ir paieška. Įvykių skaičiai rodo tik susietus CRIB signalus; patvirtinti išpirkimai ir neįvykdymai neskaičiuojami be papildomo šaltinio patikros.')
     render_status_legend()
     def style_row(row):
         color = _status_color(row['Statusas'])
@@ -639,9 +840,11 @@ def render_bonds_page(report_result=None):
     for col in ('Išpirkimo terminas', 'Išregistravimo data', 'Kitas atkarpos mokėjimas'):
         table[col] = pd.to_datetime(table[col], errors='coerce').dt.date
     table['Suma'] = pd.to_numeric(table['Suma'], errors='coerce')
-    st.dataframe(table.style.apply(style_row, axis=1).format({'Suma': lambda v: '' if pd.isna(v) else f'{v:,.0f} EUR'.replace(',', ' ')}, na_rep=''),
+    helper_cols = [c for c in table.columns if c.startswith('_')]
+    shown = table.drop(columns=helper_cols)
+    st.dataframe(shown.style.apply(style_row, axis=1).format({'Suma': lambda v: '' if pd.isna(v) else f'{v:,.0f} EUR'.replace(',', ' ')}, na_rep=''),
                  use_container_width=True, hide_index=True, height=500)
-    st.download_button('Atsisiųsti Excel', to_excel_bytes(table), f'obligaciju_stebesena_{date.today():%Y%m%d}.xlsx',
+    st.download_button('Atsisiųsti Excel', to_excel_bytes(shown), f'obligaciju_stebesena_{date.today():%Y%m%d}.xlsx',
                        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
     st.subheader('Vienos emisijos įvykių istorija')
     if table.empty:
@@ -657,12 +860,55 @@ def render_bonds_page(report_result=None):
     selected_isin = st.selectbox('Emisija', table['ISIN'].tolist(), format_func=isin_label)
     r = info[selected_isin]
     st.markdown(f"**Emitentas:** {r.get('Emitentas') or '–'}  \n"
-                f"**Emisija:** {r.get('Emisija') or '–'}  \n"
-                f"**ISIN:** {selected_isin}")
-    for e in sorted(events[selected_isin], key=lambda x: x['date'] if pd.notna(x['date']) else pd.Timestamp.min, reverse=True):
+                f"**Emisija:** {r.get('_bond_title') or '–'}  \n"
+                f"**ISIN:** {selected_isin}  \n"
+                f"**Automatinis statusas:** {r.get('_auto_status')}")
+    if r.get('Įspėjimas'):
+        st.warning('❗ ' + r['Įspėjimas'])
+
+    # --- Rankinis statusas ---
+    manual = overrides.get(selected_isin)
+    options = ['Automatinis (pagal pranešimus)'] + [STATUS_TEXT[e] for e in LEGEND_ORDER]
+    current = manual['status'] if manual and manual.get('status') in options else options[0]
+    with st.form(f'manual_status_{selected_isin}'):
+        st.markdown('**Rankinis statusas** ✍️')
+        new_status = st.selectbox('Statusas', options, index=options.index(current),
+                                  help='Rankinis statusas turi pirmenybę prieš automatinį. „Automatinis“ – grąžina skaičiavimą pagal pranešimus.')
+        new_note = st.text_input('Pastaba (pvz., kodėl pakeista)', value=(manual.get('note') or '') if manual else '')
+        if manual:
+            st.caption(f"Paskutinį kartą keista: {str(manual.get('updated_at') or '')[:16].replace('T', ' ')}")
+        submitted = st.form_submit_button('Išsaugoti statusą', disabled=bool(ovr_err))
+    if submitted:
+        err = (bdb.delete_status_override(selected_isin) if new_status == options[0]
+               else bdb.save_status_override(selected_isin, new_status, new_note))
+        if err:
+            st.error(err)
+        else:
+            st.success('Statusas išsaugotas.')
+            st.rerun()
+
+    # --- Įvykiai (su galimybe atsieti pranešimą nuo šios emisijos) ---
+    shown_events = sorted(raw_events[selected_isin], key=lambda x: x['date'] if pd.notna(x['date']) else pd.Timestamp.min, reverse=True)
+    if not shown_events:
+        st.info('Su šia emisija susietų CRIB pranešimų nėra.')
+    for e in shown_events:
         if chosen != 'Visi metai' and (pd.isna(e['date']) or e['date'].year != chosen):
             continue
-        with st.expander(f"{e['date'].strftime('%Y-%m-%d') if pd.notna(e['date']) else '?'} | {e['category']} | {e['title'][:90]}"):
+        key = event_key(e)
+        is_excluded = (selected_isin, key) in exclusions
+        prefix = '🚫 [atsieta] ' if is_excluded else ''
+        with st.expander(f"{prefix}{e['date'].strftime('%Y-%m-%d') if pd.notna(e['date']) else '?'} | {e['category']} | {e['title'][:90]}"):
             st.write(e['text'][:5000])
+            b1, b2 = st.columns([1, 2])
             if e['url'].startswith(('https://','http://')):
-                st.link_button('Atidaryti pranešimą', e['url'])
+                b1.link_button('Atidaryti pranešimą', e['url'])
+            btn_key = f"evt_{selected_isin}_{abs(hash(key))}"
+            if is_excluded:
+                if b2.button('↩️ Vėl priskirti šiai emisijai', key=btn_key, disabled=bool(exc_err)):
+                    err = bdb.restore_event(selected_isin, key)
+                    st.error(err) if err else st.rerun()
+            else:
+                if b2.button('🚫 Pranešimas ne apie šią emisiją', key=btn_key, disabled=bool(exc_err),
+                             help='Pranešimas nebebus skaičiuojamas šios emisijos statusui ir įvykiams.'):
+                    err = bdb.exclude_event(selected_isin, key, e['title'])
+                    st.error(err) if err else st.rerun()
