@@ -43,20 +43,36 @@ def get_bonds(df):
 
 def category(text):
     t = norm(text)
-    # Neigimas / planavimas tikrinamas atskirai, todel statusas nera automatiskai patvirtintas.
-    if re.search(r'neispirk|neivykd|nesumoke|pradelst|default', t):
+    if re.search(r'neispirk|neivykdytas ispirk|nesumoket|pradelst', t):
         return 'Galimas neįvykdytas mokėjimas'
-    if re.search(r'prates|atidet|nukelt|pakeist.*termin', t):
+    if re.search(r'prates(tas|imas|ti)?|atidetas|nukeltas|pakeistas ispirkimo terminas', t):
         return 'Termino / sąlygų pakeitimas'
-    if re.search(r'anksciau laiko|isankstin|early redemption', t):
+    if re.search(r'isankstin|anksciau laiko', t) and re.search(r'ispirk', t):
         return 'Pranešimas apie išankstinį išpirkimą'
     if re.search(r'ispirk|redeem|redemption', t):
         return 'Pranešimas apie išpirkimą'
     if re.search(r'palukan|coupon', t):
         return 'Palūkanų pranešimas'
-    if re.search(r'emisij|obligacij|bond', t):
-        return 'Kitas obligacijų įvykis'
-    return 'Kita naujiena'
+    return 'Kitas su emisija susijęs pranešimas'
+
+AMOUNT_RE = re.compile(r'(?:emisijos|obligacij[uų]|bendra|nominalioji)[^.;\n]{0,90}?(?:suma|verte|dydis|nominalas)[^.;\n]{0,35}?(\d[\d \u00a0.,]*)(?:\s*)(mln\.?|tukst\.?|milijon[uų])?\s*(?:eur|€)', re.I)
+RATE_RE = re.compile(r'(?:metin[eė]s?\s+)?pal[uū]kan[uų]\s+(?:norma|dydis)[^.;\n]{0,55}?(\d{1,2}(?:[,.]\d{1,3})?)\s*%', re.I)
+
+def extract_fields(text):
+    amount = None
+    interest = None
+    m = AMOUNT_RE.search(text)
+    if m:
+        try:
+            v = float(m.group(1).replace(' ', '').replace('\u00a0', '').replace(',', '.'))
+            factor = 1000000 if m.group(2) and norm(m.group(2)).startswith(('mln','milijon')) else 1000 if m.group(2) else 1
+            amount = v * factor
+        except ValueError:
+            pass
+    m = RATE_RE.search(text)
+    if m:
+        interest = m.group(1).replace(',', '.') + ' %'
+    return amount, interest
 
 def link_events(bonds, news):
     events = {i: [] for i in bonds['ISIN']}
@@ -65,18 +81,28 @@ def link_events(bonds, news):
         title = str(n.get('title') or '')
         content = str(n.get('content') or '')
         company = norm(n.get('company') or '')
-        text = title + ' ' + content
+        text = title + '. ' + content
         codes = {x.upper() for x in ISIN_RE.findall(text)}
         if codes:
             targets = codes & set(events)
         else:
-            # Tikslus emitento sutapimas: kai yra kelios emisijos, be ISIN nepriskiriame visoms.
             matches = [i for i, a in aliases.items() if a and company == a]
-            targets = set(matches) if len(matches) == 1 and re.search(r'obligacij|ispirk|palukan|bond|emisij', norm(text)) else set()
+            # Be ISIN, jei emitentas turi kelias emisijas, priskyrimas nepatikimas.
+            targets = set(matches) if len(matches) == 1 and re.search(r'obligacij|ispirk|palukan|bond|emisij', norm(title)) else set()
         for isin in targets:
+            # Keliu ISIN pranesime imamas tik lokalus kontekstas prie konkretaus ISIN.
+            if codes:
+                sentences = re.split(r'(?<=[.!?])\s+|\n+', text)
+                local = ' '.join(x for x in sentences if isin in x.upper())
+                if not local:
+                    local = title
+            else:
+                local = text
+            amount, interest = extract_fields(local)
             events[isin].append({'date': pd.to_datetime(n.get('published_at'), errors='coerce'),
-                                 'category': category(text), 'title': title,
-                                 'url': str(n.get('url') or ''), 'text': text})
+                                 'category': category(local), 'title': title,
+                                 'url': str(n.get('url') or ''), 'text': local,
+                                 'amount': amount, 'interest': interest})
     return events
 
 def render_bonds_page(report_result=None):
@@ -117,8 +143,10 @@ def render_bonds_page(report_result=None):
             status = '🔵 Išpirkimo pranešimas (tikrinti)'
         else:
             status = '⚪ Nepatvirtinta'
+        extracted_amount = next((e['amount'] for e in all_ev if e.get('amount') is not None), None)
+        extracted_interest = next((e['interest'] for e in all_ev if e.get('interest')), None)
         history = '\n'.join(f"{e['date'].strftime('%Y-%m-%d') if pd.notna(e['date']) else '?'} | {e['category']} | {e['title']} | {e['url']}" for e in selected)
-        rows.append({'Emitentas': b['Emitentas'], 'ISIN': isin, 'Suma': b['Suma'], 'Palūkanos': b['Palūkanos'],
+        rows.append({'Emitentas': b['Emitentas'], 'ISIN': isin, 'Suma': b['Suma'] if pd.notna(b['Suma']) else extracted_amount, 'Palūkanos': b['Palūkanos'] if pd.notna(b['Palūkanos']) else extracted_interest,
                      'Išpirkimo terminas': b['Išpirkimo terminas'], 'Išregistravimo data': b['Išregistravimo data'],
                      'Kategorija': ', '.join(dict.fromkeys(e['category'] for e in selected)),
                      'Įvykiai (naujausi pirmiausia)': history, 'Statusas': status,
@@ -132,7 +160,7 @@ def render_bonds_page(report_result=None):
     b.metric('Su įvykiais', int((table['Įvykių skaičius'] > 0).sum()))
     c.metric('Galimo neįvykdymo signalai', int(table['Statusas'].str.contains('🔴', regex=False).sum()))
     d.metric('Patvirtinti išpirkimai / neįvykdymai', 'Nėra patikimo patvirtinimo')
-    st.caption('Skaičiai rodo tik susietus CRIB signalus, ne visos rinkos išpirkimų statistiką. Patvirtinti išpirkimai ir neįvykdymai neskaičiuojami be papildomo šaltinio patikros.')
+    st.caption('Suma ir palūkanos pildomos tik kai aiškiai atpažintos pranešime; ne visi pranešimai turi šiuos duomenis. Skaičiai rodo tik susietus CRIB signalus, ne visos rinkos išpirkimų statistiką. Patvirtinti išpirkimai ir neįvykdymai neskaičiuojami be papildomo šaltinio patikros.')
     search = st.text_input('Ieškoti pagal emitentą arba ISIN')
     if search:
         table = table[table['Emitentas'].astype(str).str.contains(search, case=False, regex=False) | table['ISIN'].str.contains(search, case=False, regex=False)]
