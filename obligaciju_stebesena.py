@@ -2,6 +2,7 @@
 import io
 import re
 import unicodedata
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 import pandas as pd
@@ -50,7 +51,11 @@ def get_bonds(df):
 # https://nasdaqbaltic.com/statistics/lt/instrument/<ISIN>/security
 # ------------------------------------------------------------
 NASDAQ_SECURITY_URL = 'https://nasdaqbaltic.com/statistics/lt/instrument/{isin}/security'
-_HTTP_HEADERS = {'User-Agent': 'Mozilla/5.0 (RinkosPulsas)', 'Accept-Language': 'lt,en;q=0.8'}
+_HTTP_HEADERS = {
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+    'Accept-Language': 'lt-LT,lt;q=0.9,en;q=0.8',
+}
 
 # Etiketė puslapyje (normalizuota) -> mūsų laukas
 TERM_LABELS = {
@@ -103,27 +108,15 @@ def _label_value_pairs(soup):
     return pairs
 
 
-def fetch_bond_terms(isin):
-    """Grąžina vienos emisijos sąlygas iš Nasdaq Baltic. Klaidos atveju – tuščią dict."""
-    url = NASDAQ_SECURITY_URL.format(isin=isin)
-    try:
-        try:
-            r = requests.get(url, headers=_HTTP_HEADERS, timeout=25)
-        except requests.exceptions.SSLError:
-            urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-            r = requests.get(url, headers=_HTTP_HEADERS, timeout=25, verify=False)
-        if r.status_code != 200:
-            return {}
-    except Exception:
-        return {}
-
+def _terms_from_html(html, url):
     raw = {}
-    for label, value in _label_value_pairs(BeautifulSoup(r.text, 'html.parser')):
+    for label, value in _label_value_pairs(BeautifulSoup(html or '', 'html.parser')):
         key = TERM_LABELS.get(norm(label))
         if key and key not in raw:
             raw[key] = value
-
-    out = {'Šaltinis': url} if raw else {}
+    if not raw:
+        return {}
+    out = {'Šaltinis': url}
     if 'Suma' in raw:
         out['Suma'] = _parse_amount(raw['Suma'])
     if out.get('Suma') is None and 'Kiekis, vnt' in raw and 'Nominalas' in raw:
@@ -140,13 +133,82 @@ def fetch_bond_terms(isin):
     return out
 
 
-@st.cache_data(ttl=12 * 3600, show_spinner=False)
-def load_bond_terms(isins):
-    """Nuskaito visų ISIN sąlygas lygiagrečiai; rezultatas kešuojamas 12 val."""
+def fetch_bond_terms(isin):
+    """Per requests. Grąžina (sąlygos, klaidos_aprašas)."""
+    url = NASDAQ_SECURITY_URL.format(isin=isin)
+    try:
+        try:
+            r = requests.get(url, headers=_HTTP_HEADERS, timeout=25)
+        except requests.exceptions.SSLError:
+            urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+            r = requests.get(url, headers=_HTTP_HEADERS, timeout=25, verify=False)
+    except Exception as exc:
+        return {}, f'requests klaida: {type(exc).__name__}: {exc}'[:200]
+    if r.status_code != 200:
+        return {}, f'HTTP {r.status_code}'
+    terms = _terms_from_html(r.text, url)
+    if not terms:
+        return {}, f'HTTP 200, bet lentelė nerasta (atsakymo ilgis {len(r.text)})'
+    return terms, ''
+
+
+def fetch_bond_terms_selenium(isins):
+    """Atsarginis būdas per naršyklę (Chromium yra packages.txt)."""
+    results, errors = {}, {}
+    try:
+        from rinkos_logika import _init_driver
+        driver = _init_driver()
+    except Exception as exc:
+        return results, {i: f'Selenium nepasileido: {exc}'[:200] for i in isins}
+    try:
+        for isin in isins:
+            url = NASDAQ_SECURITY_URL.format(isin=isin)
+            try:
+                driver.get(url)
+                terms = _terms_from_html(driver.page_source, url)
+                if terms:
+                    results[isin] = terms
+                else:
+                    errors[isin] = 'Selenium: lentelė nerasta'
+            except Exception as exc:
+                errors[isin] = f'Selenium klaida: {exc}'[:200]
+    finally:
+        try:
+            driver.quit()
+        except Exception:
+            pass
+    return results, errors
+
+
+# Proceso lygio talpykla: saugomos TIK sėkmingai gautos sąlygos (nesėkmės nekešuojamos).
+_TERMS_CACHE = {}
+_TERMS_TTL_SEC = 12 * 3600
+
+
+def load_bond_terms(isins, use_selenium_fallback=True):
+    """Grąžina ({isin: sąlygos}, {isin: klaida})."""
+    now = time.time()
     isins = sorted(set(isins))
-    with ThreadPoolExecutor(max_workers=6) as pool:
-        results = list(pool.map(fetch_bond_terms, isins))
-    return dict(zip(isins, results))
+    terms = {i: _TERMS_CACHE[i][1] for i in isins if i in _TERMS_CACHE and now - _TERMS_CACHE[i][0] < _TERMS_TTL_SEC}
+    todo = [i for i in isins if i not in terms]
+    errors = {}
+    if todo:
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            for isin, (t, err) in zip(todo, pool.map(fetch_bond_terms, todo)):
+                if t:
+                    terms[isin] = t
+                    _TERMS_CACHE[isin] = (now, t)
+                else:
+                    errors[isin] = err
+    if errors and use_selenium_fallback:
+        sel_terms, sel_errors = fetch_bond_terms_selenium(list(errors))
+        for isin, t in sel_terms.items():
+            terms[isin] = t
+            _TERMS_CACHE[isin] = (now, t)
+            errors.pop(isin, None)
+        for isin, err in sel_errors.items():
+            errors[isin] = errors[isin] + ' | ' + err
+    return terms, errors
 
 
 def category(text):
@@ -234,10 +296,13 @@ def render_bonds_page(report_result=None):
         st.warning(f'CRIB duomenų nepavyko gauti: {exc}')
         news = pd.DataFrame()
     with st.spinner('Nuskaitomos emisijų sąlygos iš Nasdaq Baltic...'):
-        terms = load_bond_terms(tuple(bonds['ISIN']))
-    missing_terms = [i for i in bonds['ISIN'] if not terms.get(i)]
-    if missing_terms:
-        st.caption(f'Nasdaq Baltic sąlygų nepavyko gauti {len(missing_terms)} emisijoms: ' + ', '.join(missing_terms[:15]) + (' ...' if len(missing_terms) > 15 else ''))
+        terms, term_errors = load_bond_terms(tuple(bonds['ISIN']))
+    with st.expander(f'Nasdaq emisijų duomenys: gauta {len(terms)} iš {len(bonds)}' + (f', nepavyko {len(term_errors)}' if term_errors else ''), expanded=bool(term_errors) and not terms):
+        if term_errors:
+            st.dataframe(pd.DataFrame([{'ISIN': k, 'Priežastis': v} for k, v in sorted(term_errors.items())]), hide_index=True, use_container_width=True)
+        if st.button('Nuskaityti Nasdaq duomenis iš naujo'):
+            _TERMS_CACHE.clear()
+            st.rerun()
     events = link_events(bonds, news)
     rows = []
     for _, b in bonds.iterrows():
