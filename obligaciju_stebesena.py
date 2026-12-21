@@ -563,7 +563,21 @@ def render_bonds_page(report_result=None):
     st.download_button('Atsisiųsti Excel', to_excel_bytes(table), f'obligaciju_stebesena_{date.today():%Y%m%d}.xlsx',
                        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
     st.subheader('Vienos emisijos įvykių istorija')
-    selected_isin = st.selectbox('ISIN', table['ISIN'].tolist())
+    if table.empty:
+        st.info('Pagal paiešką emisijų nerasta.')
+        return
+    info = {r['ISIN']: r for _, r in table.iterrows()}
+
+    def isin_label(isin):
+        r = info[isin]
+        parts = [str(r.get('Emitentas') or '').strip(), str(r.get('Emisija') or '').strip(), isin]
+        return ' | '.join(p for p in parts if p)
+
+    selected_isin = st.selectbox('Emisija', table['ISIN'].tolist(), format_func=isin_label)
+    r = info[selected_isin]
+    st.markdown(f"**Emitentas:** {r.get('Emitentas') or '–'}  \n"
+                f"**Emisija:** {r.get('Emisija') or '–'}  \n"
+                f"**ISIN:** {selected_isin}")
     for e in sorted(events[selected_isin], key=lambda x: x['date'] if pd.notna(x['date']) else pd.Timestamp.min, reverse=True):
         if chosen != 'Visi metai' and (pd.isna(e['date']) or e['date'].year != chosen):
             continue
