@@ -6,6 +6,7 @@ from datetime import date
 import pandas as pd
 import streamlit as st
 from supabase_cache import load_news_df
+from issuer_cache import load_issuer_df
 
 ISIN_RE = re.compile(r'\b(?:LT|XS)[A-Z0-9]{10}\b', re.I)
 
@@ -80,21 +81,18 @@ def link_events(bonds, news):
 
 def render_bonds_page(report_result=None):
     st.title('Obligacijų stebėsena')
-    st.caption('Nasdaq CSD / Nasdaq statistikos emisijų duomenys ir CRIB pranešimai. Pranešimų klasifikacija yra preliminari.')
+    st.caption('Emisijų ISIN iš Supabase market_issuers (Nasdaq statistika); naujienos iš market_news (CRIB). Klasifikacija preliminari.')
     years = list(range(date.today().year, 2023, -1))
     chosen = st.selectbox('Metai (pagal pranešimo / įvykio datą)', ['Visi metai'] + years, index=1 if years else 0)
     mode = st.radio('Rodikliai', ['Pasirinktų metų įvykiai', 'Dabartinė būklė'], horizontal=True)
-    raw = (report_result or {}).get('df_raw') if isinstance(report_result, dict) else None
-    upload = st.file_uploader('Emisijų sąrašas (Nasdaq CSD CSV / Excel; jei nėra ataskaitos duomenų)', type=['csv','xlsx'], key='bond_upload')
-    if upload is not None:
-        try:
-            raw = pd.read_csv(upload) if upload.name.lower().endswith('.csv') else pd.read_excel(upload)
-        except Exception as exc:
-            st.error(f'Nepavyko nuskaityti emisijų failo: {exc}')
-            return
+    try:
+        raw = load_issuer_df(source="nasdaq_statistics", market="VLN")
+    except Exception as exc:
+        st.error(f"Nepavyko nuskaityti Supabase market_issuers: {exc}")
+        return
     bonds = get_bonds(raw)
     if bonds.empty:
-        st.info('Šioje sesijoje nėra obligacijų ISIN sąrašo. Sugeneruokite rinkos ataskaitą arba įkelkite Nasdaq CSD emisijų CSV / Excel failą su ISIN ir emitentu.')
+        st.info('Supabase market_issuers lentelėje nerasta obligacijų emisijų su LT arba XS ISIN. Patikrinkite Nasdaq statistikos atnaujinimą.')
         return
     try:
         news = load_news_df('crib', date(2024,1,1), date.today())
