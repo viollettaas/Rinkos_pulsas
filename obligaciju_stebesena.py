@@ -590,7 +590,7 @@ def to_excel_bytes(table):
             cell.font = Font(bold=True, color='FFFFFF')
             cell.fill = header_fill
             cell.alignment = Alignment(wrap_text=True, vertical='center')
-        widths = {'Įspėjimas': 45, 'Rankinė pastaba': 35, 'Emitentas': 32, 'Emisija': 34, 'ISIN': 15, 'Galioja': 9, 'Sąrašas': 20, 'Suma': 16, 'Palūkanos': 11,
+        widths = {'Įspėjimas': 45, 'Rankinė pastaba': 35, 'Rankinis statusas': 28, 'Emitentas': 32, 'Emisija': 34, 'ISIN': 15, 'Galioja': 9, 'Sąrašas': 20, 'Suma': 16, 'Palūkanos': 11,
                   'Išpirkimo terminas': 13, 'Išregistravimo data': 13, 'Kitas atkarpos mokėjimas': 13, 'CSD statusas': 12,
                   'Kategorija': 40, 'Įvykiai (naujausi pirmiausia)': 80, 'Statusas': 28, 'Įvykių skaičius': 10}
         for idx, col in enumerate(df.columns, start=1):
@@ -796,6 +796,7 @@ def render_bonds_page(report_result=None):
                      'Kategorija': ', '.join(dict.fromkeys(e['category'] for e in selected)),
                      'Įvykiai (naujausi pirmiausia)': history, 'Statusas': status,
                      'Įspėjimas': warning,
+                     'Rankinis statusas': (manual.get('status') or '') if manual else '',
                      'Rankinė pastaba': (manual.get('note') or '') if manual else '',
                      'Įvykių skaičius': len(selected),
                      '_auto_status': auto_status, '_bond_title': bond_title})
@@ -842,8 +843,52 @@ def render_bonds_page(report_result=None):
     table['Suma'] = pd.to_numeric(table['Suma'], errors='coerce')
     helper_cols = [c for c in table.columns if c.startswith('_')]
     shown = table.drop(columns=helper_cols)
-    st.dataframe(shown.style.apply(style_row, axis=1).format({'Suma': lambda v: '' if pd.isna(v) else f'{v:,.0f} EUR'.replace(',', ' ')}, na_rep=''),
-                 use_container_width=True, hide_index=True, height=500)
+    can_edit = not ovr_err
+    if can_edit:
+        st.info('✏️ **Statusą (spalvą) galite keisti tiesiai lentelėje:** stulpelyje **„Rankinis statusas“** pasirinkite spalvą, '
+                'stulpelyje **„Rankinė pastaba“** įrašykite priežastį, tada spauskite **„💾 Išsaugoti pakeitimus“** po lentele. '
+                'Tuščias „Rankinis statusas“ = automatinis (pagal pranešimus). Pranešimą nuo emisijos atsieti galite apačioje, '
+                'skiltyje „Vienos emisijos įvykių istorija“.')
+    else:
+        st.warning('✏️ Statuso redagavimas neveikia, nes Supabase lentelė bond_status_overrides nepasiekiama. '
+                   'Paleiskite obligaciju_db.sql Supabase SQL Editor lange ir perkraukite puslapį.')
+    manual_options = [''] + [STATUS_TEXT[e] for e in LEGEND_ORDER]
+    editor_key = 'bond_editor_' + str(abs(hash(tuple(shown['ISIN']))))
+    edited = st.data_editor(
+        shown.style.apply(style_row, axis=1).format({'Suma': lambda v: '' if pd.isna(v) else f'{v:,.0f} EUR'.replace(',', ' ')}, na_rep=''),
+        column_config={
+            'Rankinis statusas': st.column_config.SelectboxColumn(
+                '✏️ Rankinis statusas', options=manual_options, width='medium',
+                help='Pasirinkite spalvą/statusą. Tuščia – automatinis statusas pagal pranešimus.'),
+            'Rankinė pastaba': st.column_config.TextColumn('✏️ Rankinė pastaba', width='medium',
+                                                            help='Pvz., „Išpirkta, patikrinta CSD“.'),
+        },
+        disabled=[c for c in shown.columns if c not in ('Rankinis statusas', 'Rankinė pastaba')] if can_edit else True,
+        use_container_width=True, hide_index=True, height=500, key=editor_key)
+    if can_edit:
+        before = shown.set_index('ISIN')[['Rankinis statusas', 'Rankinė pastaba']].fillna('')
+        after = pd.DataFrame(edited).set_index('ISIN')[['Rankinis statusas', 'Rankinė pastaba']].fillna('')
+        changed = [i for i in after.index if tuple(after.loc[i]) != tuple(before.loc[i])]
+        if changed:
+            st.caption('Pakeista: ' + ', '.join(changed[:10]) + (' ...' if len(changed) > 10 else ''))
+        if st.button(f'💾 Išsaugoti pakeitimus ({len(changed)})', disabled=not changed, type='primary'):
+            errs = []
+            for i in changed:
+                new_status, new_note = after.loc[i, 'Rankinis statusas'], after.loc[i, 'Rankinė pastaba']
+                if new_status:
+                    err = bdb.save_status_override(i, new_status, new_note)
+                elif new_note:
+                    err = f'{i}: pastaba neišsaugota – pirmiausia pasirinkite rankinį statusą'
+                else:
+                    err = bdb.delete_status_override(i)
+                if err:
+                    errs.append(err)
+            if errs:
+                st.error('\n\n'.join(errs))
+            else:
+                st.session_state.pop(editor_key, None)
+                st.success('Pakeitimai išsaugoti.')
+                st.rerun()
     st.download_button('Atsisiųsti Excel', to_excel_bytes(shown), f'obligaciju_stebesena_{date.today():%Y%m%d}.xlsx',
                        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
     st.subheader('Vienos emisijos įvykių istorija')
