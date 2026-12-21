@@ -709,6 +709,8 @@ if report_param == "emitentai":
     report_mode = "Emitentų atranka"
 elif report_param == "vadovai":
     report_mode = "Vadovų sandoriai"
+elif report_param == "obligacijos":
+    report_mode = "Obligacijų stebėsena"
 else:
     report_mode = "Rinkos apžvalga"
 
@@ -721,6 +723,7 @@ with st.sidebar:
     rinkos_active = "active" if report_mode == "Rinkos apžvalga" else ""
     emitentai_active = "active" if report_mode == "Emitentų atranka" else ""
     vadovai_active = "active" if report_mode == "Vadovų sandoriai" else ""
+    obligacijos_active = "active" if report_mode == "Obligacijų stebėsena" else ""
 
     nav_html = f"""
         <div class="report-nav-title">
@@ -738,6 +741,12 @@ with st.sidebar:
                 <div class="report-nav-item {emitentai_active}">
                     <div class="nav-icon">👥</div>
                     <div>Emitentų atranka</div>
+                </div>
+            </a>
+            <a href="?report=obligacijos" target="_self">
+                <div class="report-nav-item {obligacijos_active}">
+                    <div class="nav-icon">🏦</div>
+                    <div>Obligacijų stebėsena</div>
                 </div>
             </a>
             <a href="?report=vadovai" target="_self">
@@ -792,6 +801,15 @@ with st.sidebar:
         except Exception as exc:
             st.error("Nepavyko atnaujinti duomenų bazės.")
             st.exception(exc)
+
+
+# ============================================================
+# OBLIGACIJU STEBESENA
+# ============================================================
+if report_mode == "Obligacijų stebėsena":
+    from obligaciju_stebesena import render_bonds_page
+    render_bonds_page(st.session_state.get("report_result"))
+    st.stop()
 
 
 # ============================================================
