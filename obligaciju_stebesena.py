@@ -108,15 +108,25 @@ def _label_value_pairs(soup):
     return pairs
 
 
+MARKET_RE = re.compile(r'^\s*(Vilnius|Ryga|Riga|Talinas|Tallinn)\s*\|\s*(.+)$', re.I)
+
+
 def _terms_from_html(html, url):
     raw = {}
-    for label, value in _label_value_pairs(BeautifulSoup(html or '', 'html.parser')):
+    soup = BeautifulSoup(html or '', 'html.parser')
+    market = None
+    for p_el in soup.find_all('p'):
+        m = MARKET_RE.match(p_el.get_text(' ', strip=True))
+        if m:
+            market = m.group(1).capitalize()
+            break
+    for label, value in _label_value_pairs(soup):
         key = TERM_LABELS.get(norm(label))
         if key and key not in raw:
             raw[key] = value
     if not raw:
         return {}
-    out = {'Šaltinis': url}
+    out = {'Šaltinis': url, 'Rinka': market}
     if 'Suma' in raw:
         out['Suma'] = _parse_amount(raw['Suma'])
     if out.get('Suma') is None and 'Kiekis, vnt' in raw and 'Nominalas' in raw:
@@ -211,6 +221,92 @@ def load_bond_terms(isins, use_selenium_fallback=True):
     return terms, errors
 
 
+# ------------------------------------------------------------
+# Visų obligacijų sąrašas iš https://nasdaqbaltic.com/statistics/lt/bonds
+# ------------------------------------------------------------
+NASDAQ_BONDS_URL = 'https://nasdaqbaltic.com/statistics/lt/bonds'
+INSTRUMENT_HREF_RE = re.compile(r'/instrument/([A-Z]{2}[A-Z0-9]{9}[0-9])/', re.I)
+_BOND_LIST_CACHE = {'ts': 0, 'df': None}
+
+
+def _short_issuer_name(bond_name):
+    """'Civinity 10% 4Y' -> 'Civinity'; 'Vytis Reno Loans 28Y' -> 'Vytis Reno Loans'."""
+    name = re.split(r'\s+(?=\d+(?:[.,]\d+)?\s*%|\d+(?:[.,]\d+)?Y\b|\d+min\b(?!\w))', str(bond_name or ''), maxsplit=1)[0]
+    name = re.sub(r'\s+(green|bond|obligacijos)$', '', name.strip(), flags=re.I)
+    return name.strip() or str(bond_name or '').strip()
+
+
+def _section_for_table(table):
+    """Nustato sąrašą pagal artimiausias ankstesnes h2 antraštes."""
+    for h in table.find_all_previous(['h2', 'h1']):
+        t = norm(h.get_text(' ', strip=True))
+        if 'vyriausyb' in t:
+            return 'Vyriausybės obligacijos'
+        if 'first north' in t and 'uzsienio' in t:
+            return 'First North užsienio'
+        if 'first north' in t:
+            return 'First North'
+        if 'bendrov' in t or 'reguliuojam' in t:
+            return 'Reguliuojama rinka'
+    return ''
+
+
+def parse_nasdaq_bond_list(html):
+    soup = BeautifulSoup(html or '', 'html.parser')
+    rows = []
+    for table in soup.find_all('table'):
+        section = _section_for_table(table)
+        for tr in table.find_all('tr'):
+            link = tr.find('a', href=INSTRUMENT_HREF_RE)
+            if not link:
+                continue
+            isin = INSTRUMENT_HREF_RE.search(link['href']).group(1).upper()
+            cells = tr.find_all('td')
+            ticker = cells[1].get_text(' ', strip=True) if len(cells) > 1 else ''
+            bond_name = link.get_text(' ', strip=True)
+            row_section = section
+            if re.search(r'\b(gov|government)\b', bond_name, re.I):
+                row_section = 'Vyriausybės obligacijos'
+            rows.append({'ISIN': isin, 'Emisija': bond_name, 'Trumpinys': ticker,
+                         'Emitentas': _short_issuer_name(bond_name), 'Sąrašas': row_section})
+    df = pd.DataFrame(rows, columns=['ISIN', 'Emisija', 'Trumpinys', 'Emitentas', 'Sąrašas'])
+    return df.drop_duplicates('ISIN', keep='first').reset_index(drop=True)
+
+
+def load_nasdaq_bond_list():
+    """Grąžina (DataFrame, klaida). Kešuojama 12 val. tik sėkmės atveju."""
+    now = time.time()
+    if _BOND_LIST_CACHE['df'] is not None and now - _BOND_LIST_CACHE['ts'] < _TERMS_TTL_SEC:
+        return _BOND_LIST_CACHE['df'], ''
+    err = ''
+    html = ''
+    try:
+        r = requests.get(NASDAQ_BONDS_URL, headers=_HTTP_HEADERS, timeout=40)
+        if r.status_code == 200:
+            html = r.text
+        else:
+            err = f'HTTP {r.status_code}'
+    except Exception as exc:
+        err = f'requests klaida: {exc}'[:200]
+    df = parse_nasdaq_bond_list(html)
+    if df.empty:
+        try:
+            from rinkos_logika import _init_driver
+            driver = _init_driver()
+            try:
+                driver.get(NASDAQ_BONDS_URL)
+                time.sleep(2)
+                df = parse_nasdaq_bond_list(driver.page_source)
+            finally:
+                driver.quit()
+        except Exception as exc:
+            err = (err + ' | ' if err else '') + f'Selenium: {exc}'[:200]
+    if df.empty:
+        return df, err or 'sąrašas tuščias'
+    _BOND_LIST_CACHE.update(ts=now, df=df)
+    return df, ''
+
+
 def category(text):
     t = norm(text)
     if re.search(r'neispirk|neivykdytas ispirk|nesumoket|pradelst', t):
@@ -277,18 +373,60 @@ def link_events(bonds, news):
 
 def render_bonds_page(report_result=None):
     st.title('Obligacijų stebėsena')
-    st.caption('Emisijų ISIN iš Supabase market_issuers (Nasdaq statistika); naujienos iš market_news (CRIB). Klasifikacija preliminari.')
+    st.caption('Emisijų sąrašas ir sąlygos iš Nasdaq Baltic (statistics/lt/bonds ir emisijų puslapių), papildomai iš Supabase market_issuers; naujienos iš market_news (CRIB). Klasifikacija preliminari.')
     years = list(range(date.today().year, 2023, -1))
-    chosen = st.selectbox('Metai (pagal pranešimo / įvykio datą)', ['Visi metai'] + years, index=1 if years else 0)
-    mode = st.radio('Rodikliai', ['Pasirinktų metų įvykiai', 'Dabartinė būklė'], horizontal=True)
+    c1, c2 = st.columns([1, 2])
+    chosen = c1.selectbox('Metai (pagal pranešimo / įvykio datą)', ['Visi metai'] + years, index=1 if years else 0)
+    mode = c2.radio('Rodikliai', ['Pasirinktų metų įvykiai', 'Dabartinė būklė'], horizontal=True)
+    f1, f2, f3 = st.columns(3)
+    only_with_events = f1.checkbox('Rodyti tik emisijas su įvykiais', value=False)
+    only_vilnius = f2.checkbox('Tik Nasdaq Vilnius emisijos', value=True,
+                               help='LT ISIN ir XS emisijos, kurių pagrindinė rinka Vilnius. Išjungus rodomos ir Rygos bei Talino emisijos.')
+    show_gov = f3.checkbox('Rodyti Vyriausybės obligacijas', value=False)
+
+    # 1) Nasdaq Baltic obligacijų sąrašas (visos šiuo metu listinguojamos emisijos)
+    with st.spinner('Nuskaitomas Nasdaq Baltic obligacijų sąrašas...'):
+        nasdaq_list, list_error = load_nasdaq_bond_list()
+    if list_error:
+        st.warning(f'Nasdaq obligacijų sąrašo gauti nepavyko ({list_error}); rodomos tik market_issuers emisijos.')
+
+    # 2) market_issuers – pilni emitentų pavadinimai ir jau išbrauktos emisijos
     try:
         raw = load_issuer_df(source="nasdaq_statistics", market="VLN")
+        db_bonds = get_bonds(raw)
     except Exception as exc:
-        st.error(f"Nepavyko nuskaityti Supabase market_issuers: {exc}")
-        return
-    bonds = get_bonds(raw)
+        st.warning(f"Nepavyko nuskaityti Supabase market_issuers: {exc}")
+        db_bonds = pd.DataFrame(columns=['ISIN', 'Emitentas'])
+
+    if not nasdaq_list.empty:
+        bonds = nasdaq_list.copy()
+        if not show_gov:
+            bonds = bonds[bonds['Sąrašas'] != 'Vyriausybės obligacijos']
+        if only_vilnius:
+            bonds = bonds[bonds['ISIN'].str[:2].isin(['LT', 'XS'])]
+        # pilnas emitento pavadinimas iš DB, jei ISIN sutampa
+        if not db_bonds.empty:
+            db_names = dict(zip(db_bonds['ISIN'], db_bonds['Emitentas']))
+            bonds['Emitentas'] = [db_names.get(i) if pd.notna(db_names.get(i)) and str(db_names.get(i)).strip() else e
+                                  for i, e in zip(bonds['ISIN'], bonds['Emitentas'])]
+        # emisijos iš DB, kurių nebėra Nasdaq sąraše (išpirktos / išbrauktos)
+        extra = db_bonds[~db_bonds['ISIN'].isin(nasdaq_list['ISIN'])].copy()
+        if only_vilnius and not extra.empty:
+            extra = extra[extra['ISIN'].str[:2].isin(['LT', 'XS'])]
+        if not extra.empty:
+            extra['Sąrašas'] = 'Nebėra Nasdaq sąraše'
+            extra['Emisija'] = ''
+            bonds = pd.concat([bonds, extra[['ISIN', 'Emitentas', 'Emisija', 'Sąrašas']]], ignore_index=True)
+    else:
+        bonds = db_bonds.copy()
+        bonds['Sąrašas'] = ''
+        bonds['Emisija'] = ''
+    for col in ('Suma', 'Palūkanos', 'Išpirkimo terminas', 'Išregistravimo data'):
+        if col not in bonds.columns:
+            bonds[col] = None
+    bonds = bonds.drop_duplicates('ISIN').reset_index(drop=True)
     if bonds.empty:
-        st.info('Supabase market_issuers lentelėje nerasta obligacijų emisijų su LT arba XS ISIN. Patikrinkite Nasdaq statistikos atnaujinimą.')
+        st.info('Obligacijų emisijų nerasta nei Nasdaq Baltic sąraše, nei Supabase market_issuers.')
         return
     try:
         news = load_news_df('crib', date(2024,1,1), date.today())
@@ -303,13 +441,16 @@ def render_bonds_page(report_result=None):
         if st.button('Nuskaityti Nasdaq duomenis iš naujo'):
             _TERMS_CACHE.clear()
             st.rerun()
+    if only_vilnius:
+        keep = [not (i.startswith('XS') and (terms.get(i) or {}).get('Rinka') not in (None, 'Vilnius')) for i in bonds['ISIN']]
+        bonds = bonds[keep].reset_index(drop=True)
     events = link_events(bonds, news)
     rows = []
     for _, b in bonds.iterrows():
         isin = b['ISIN']
         all_ev = sorted(events[isin], key=lambda e: e['date'] if pd.notna(e['date']) else pd.Timestamp.min, reverse=True)
         selected = [e for e in all_ev if chosen == 'Visi metai' or (pd.notna(e['date']) and e['date'].year == chosen)]
-        if chosen != 'Visi metai' and not selected and mode == 'Pasirinktų metų įvykiai':
+        if only_with_events and not selected:
             continue
         relevant = all_ev if mode == 'Dabartinė būklė' else selected
         cats = [e['category'] for e in relevant]
@@ -333,7 +474,8 @@ def render_bonds_page(report_result=None):
             return None
 
         # Prioritetas: Nasdaq instrumento puslapis -> market_issuers -> CRIB tekstas
-        rows.append({'Emitentas': b['Emitentas'], 'ISIN': isin,
+        rows.append({'Emitentas': b['Emitentas'], 'Emisija': b.get('Emisija') or '', 'ISIN': isin,
+                     'Sąrašas': b.get('Sąrašas') or '',
                      'Suma': pick(t.get('Suma'), b['Suma'] if pd.notna(b['Suma']) else None, extracted_amount),
                      'Palūkanos': pick(t.get('Palūkanos'), b['Palūkanos'] if pd.notna(b['Palūkanos']) else None, extracted_interest),
                      'Išpirkimo terminas': pick(t.get('Išpirkimo terminas'), b['Išpirkimo terminas'] if pd.notna(b['Išpirkimo terminas']) else None),
