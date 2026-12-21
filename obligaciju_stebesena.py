@@ -307,10 +307,59 @@ def load_nasdaq_bond_list():
     return df, ''
 
 
+# Spalvų / statusų reikšmės (naudojama lentelėje, legendoje ir Excel faile).
+# Eilės tvarka = prioritetas: pirmas tinkantis statusas laimi.
+STATUS_LEGEND = [
+    ('🔴', 'Raudona', 'Patvirtintas neįvykdytas išpirkimas arba pradelstas mokėjimas', '#f9d6d5', 'F9D6D5'),
+    ('🟠', 'Oranžinė', 'Paskelbta apie galimus mokėjimo sunkumus', '#ffe0c2', 'FFE0C2'),
+    ('🟢', 'Žalia', 'Patvirtintas sėkmingas išpirkimas', '#d9f2dd', 'D9F2DD'),
+    ('🟡', 'Geltona', 'Pakeistas išpirkimo terminas arba kitos reikšmingos sąlygos', '#fff0bc', 'FFF0BC'),
+    ('🔵', 'Mėlyna', 'Naujas pranešimas apie emisiją ar išpirkimą', '#dcecff', 'DCECFF'),
+    ('⚪', 'Be spalvos', 'Nėra naujų reikšmingų pranešimų', '', ''),
+]
+LEGEND_ORDER = ['🔴', '🟠', '🟡', '🔵', '🟢', '⚪']   # rodymo tvarka (kaip nurodyta)
+STATUS_TEXT = {
+    '🔴': '🔴 Neįvykdytas / pradelstas mokėjimas',
+    '🟠': '🟠 Galimi mokėjimo sunkumai',
+    '🟢': '🟢 Išpirkta sėkmingai',
+    '🟡': '🟡 Pakeistos sąlygos',
+    '🔵': '🔵 Naujas pranešimas',
+    '⚪': '⚪ Nėra reikšmingų pranešimų',
+}
+CATEGORY_TO_STATUS = {
+    'Neįvykdytas / pradelstas mokėjimas': '🔴',
+    'Galimi mokėjimo sunkumai': '🟠',
+    'Išpirkimas įvykdytas': '🟢',
+    'Termino / sąlygų pakeitimas': '🟡',
+}
+
+
+def status_for_categories(cats):
+    found = {CATEGORY_TO_STATUS.get(c, '🔵') for c in cats}
+    for emoji, *_ in STATUS_LEGEND:
+        if emoji in found:
+            return STATUS_TEXT[emoji]
+    return STATUS_TEXT['⚪']
+
+
+def _status_color(status, excel=False):
+    for emoji, _, _, css, xls in STATUS_LEGEND:
+        if str(status).startswith(emoji):
+            return xls if excel else css
+    return ''
+
+
 def category(text):
     t = norm(text)
-    if re.search(r'neispirk|neivykdytas ispirk|nesumoket|pradelst', t):
-        return 'Galimas neįvykdytas mokėjimas'
+    if re.search(r'neispirk|neivyk\w*( \w+){0,3} (ispirk|mokejim|isipareigojim)|nesumoke|pradelst|neatsiskait', t):
+        return 'Neįvykdytas / pradelstas mokėjimas'
+    if re.search(r'mokejimo sunkum|finansini\w* sunkum|likvidumo (sunkum|problem)|gali nepavykti|gali buti neivykdyt'
+                 r'|negaletu|negales laiku|restrukturiz|derybos su obligaciju savinink|nemokum|bankrot', t):
+        return 'Galimi mokėjimo sunkumai'
+    if re.search(r'ispirko|ispirktos|ispirkt\w* visos|sekmingai ispirk|visiskai ispirk'
+                 r'|ispirkimas (buvo )?(sekmingai )?(ivykdytas|baigtas|atliktas|uzbaigtas)'
+                 r'|(uzbaige|ivykde|atliko)( \w+){0,3} ispirkim', t):
+        return 'Išpirkimas įvykdytas'
     if re.search(r'prates(tas|imas|ti)?|atidetas|nukeltas|pakeistas ispirkimo terminas', t):
         return 'Termino / sąlygų pakeitimas'
     if re.search(r'isankstin|anksciau laiko', t) and re.search(r'ispirk', t):
@@ -371,11 +420,28 @@ def link_events(bonds, news):
                                  'amount': amount, 'interest': interest})
     return events
 
+def render_status_legend():
+    """Spalvų paaiškinimas virš lentelės."""
+    chips = []
+    for emoji in LEGEND_ORDER:
+        _, name, meaning, css, _ = next(x for x in STATUS_LEGEND if x[0] == emoji)
+        bg = css or '#ffffff'
+        chips.append(
+            f'<div style="display:flex;align-items:center;gap:8px;padding:6px 10px;border-radius:6px;'
+            f'background:{bg};border:1px solid #d5dde5;color:#17212b;font-size:0.86rem;">'
+            f'<span style="font-size:1rem">{emoji}</span><span><b>{name}</b> – {meaning}</span></div>'
+        )
+    st.markdown('**Spalvų reikšmės**')
+    st.markdown('<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(330px,1fr));gap:6px;margin-bottom:10px;">'
+                + ''.join(chips) + '</div>', unsafe_allow_html=True)
+
+
 def to_excel_bytes(table):
     """Lentelė -> .xlsx su suformatuotomis sumomis, datomis ir užfiksuota antrašte."""
     from openpyxl.styles import Font, PatternFill, Alignment
     from openpyxl.utils import get_column_letter
     df = table.copy()
+    row_colors = [_status_color(x, excel=True) for x in df['Statusas']]
     df['Statusas'] = df['Statusas'].astype(str).str.replace(r'^[^\wĄČĘĖĮŠŲŪŽąčęėįšųūž]+\s*', '', regex=True)
     for col in ('Išpirkimo terminas', 'Išregistravimo data', 'Kitas atkarpos mokėjimas'):
         if col in df.columns:
@@ -402,8 +468,30 @@ def to_excel_bytes(table):
                     cell.number_format = 'yyyy-mm-dd'
                 elif col == 'Įvykiai (naujausi pirmiausia)':
                     cell.alignment = Alignment(wrap_text=True, vertical='top')
+        for r_idx, color in enumerate(row_colors, start=2):
+            if color:
+                fill = PatternFill('solid', fgColor=color)
+                for cell in ws[r_idx]:
+                    cell.fill = fill
         ws.freeze_panes = 'C2'
         ws.auto_filter.ref = ws.dimensions
+
+        legend = pd.DataFrame([{'Spalva': next(x for x in STATUS_LEGEND if x[0] == e)[1],
+                                'Statusas lentelėje': STATUS_TEXT[e][2:],
+                                'Reikšmė': next(x for x in STATUS_LEGEND if x[0] == e)[2]} for e in LEGEND_ORDER])
+        legend.to_excel(writer, index=False, sheet_name='Spalvų reikšmės')
+        ls = writer.sheets['Spalvų reikšmės']
+        for cell in ls[1]:
+            cell.font = Font(bold=True, color='FFFFFF')
+            cell.fill = header_fill
+        for r_idx, e in enumerate(LEGEND_ORDER, start=2):
+            color = next(x for x in STATUS_LEGEND if x[0] == e)[4]
+            if color:
+                for cell in ls[r_idx]:
+                    cell.fill = PatternFill('solid', fgColor=color)
+        ls.column_dimensions['A'].width = 14
+        ls.column_dimensions['B'].width = 34
+        ls.column_dimensions['C'].width = 70
     return buf.getvalue()
 
 
@@ -490,14 +578,7 @@ def render_bonds_page(report_result=None):
             continue
         relevant = all_ev if mode == 'Dabartinė būklė' else selected
         cats = [e['category'] for e in relevant]
-        if any(c == 'Galimas neįvykdytas mokėjimas' for c in cats):
-            status = '🔴 Tikrinti galimą neįvykdymą'
-        elif any(c == 'Termino / sąlygų pakeitimas' for c in cats):
-            status = '🟡 Keistos sąlygos'
-        elif any(c.startswith('Pranešimas apie') for c in cats):
-            status = '🔵 Išpirkimo pranešimas (tikrinti)'
-        else:
-            status = '⚪ Nepatvirtinta'
+        status = status_for_categories(cats)
         extracted_amount = next((e['amount'] for e in all_ev if e.get('amount') is not None), None)
         extracted_interest = next((e['interest'] for e in all_ev if e.get('interest')), None)
         history = '\n'.join(f"{e['date'].strftime('%Y-%m-%d') if pd.notna(e['date']) else '?'} | {e['category']} | {e['title']} | {e['url']}" for e in selected)
@@ -548,12 +629,12 @@ def render_bonds_page(report_result=None):
     m4.metric('Galiojančių emisijų', int(active.sum()))
     n1, n2, n3 = st.columns(3)
     n1.metric('Emisijų su įvykiais', int((table['Įvykių skaičius'] > 0).sum()))
-    n2.metric('Galimo neįvykdymo signalai', int(table['Statusas'].str.contains('🔴', regex=False).sum()))
+    n2.metric('Neįvykdymo / sunkumų signalai', int(table['Statusas'].str.startswith(('🔴', '🟠')).sum()))
     n3.metric('Patvirtinti išpirkimai / neįvykdymai', 'Nėra patikimo patvirtinimo')
     st.caption('Galiojanti emisija – esanti Nasdaq Baltic sąraše, kurios išpirkimo terminas dar nesuėjęs. Skaičiai atitinka lentelę su pritaikytais filtrais ir paieška. Įvykių skaičiai rodo tik susietus CRIB signalus; patvirtinti išpirkimai ir neįvykdymai neskaičiuojami be papildomo šaltinio patikros.')
+    render_status_legend()
     def style_row(row):
-        s = row['Statusas']
-        color = '#f9d6d5' if '🔴' in s else '#fff0bc' if '🟡' in s else '#dcecff' if '🔵' in s else ''
+        color = _status_color(row['Statusas'])
         return [f'background-color: {color}; color: #17212b' if color else '' for _ in row]
     for col in ('Išpirkimo terminas', 'Išregistravimo data', 'Kitas atkarpos mokėjimas'):
         table[col] = pd.to_datetime(table[col], errors='coerce').dt.date
