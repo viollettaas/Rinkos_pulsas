@@ -371,6 +371,42 @@ def link_events(bonds, news):
                                  'amount': amount, 'interest': interest})
     return events
 
+def to_excel_bytes(table):
+    """Lentelė -> .xlsx su suformatuotomis sumomis, datomis ir užfiksuota antrašte."""
+    from openpyxl.styles import Font, PatternFill, Alignment
+    from openpyxl.utils import get_column_letter
+    df = table.copy()
+    df['Statusas'] = df['Statusas'].astype(str).str.replace(r'^[^\wĄČĘĖĮŠŲŪŽąčęėįšųūž]+\s*', '', regex=True)
+    for col in ('Išpirkimo terminas', 'Išregistravimo data', 'Kitas atkarpos mokėjimas'):
+        if col in df.columns:
+            df[col] = pd.to_datetime(df[col], errors='coerce')
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine='openpyxl') as writer:
+        df.to_excel(writer, index=False, sheet_name='Obligacijos')
+        ws = writer.sheets['Obligacijos']
+        header_fill = PatternFill('solid', fgColor='1F3B57')
+        for cell in ws[1]:
+            cell.font = Font(bold=True, color='FFFFFF')
+            cell.fill = header_fill
+            cell.alignment = Alignment(wrap_text=True, vertical='center')
+        widths = {'Emitentas': 32, 'Emisija': 34, 'ISIN': 15, 'Galioja': 9, 'Sąrašas': 20, 'Suma': 16, 'Palūkanos': 11,
+                  'Išpirkimo terminas': 13, 'Išregistravimo data': 13, 'Kitas atkarpos mokėjimas': 13,
+                  'Kategorija': 40, 'Įvykiai (naujausi pirmiausia)': 80, 'Statusas': 28, 'Įvykių skaičius': 10}
+        for idx, col in enumerate(df.columns, start=1):
+            letter = get_column_letter(idx)
+            ws.column_dimensions[letter].width = widths.get(col, 15)
+            for cell in ws[letter][1:]:
+                if col == 'Suma':
+                    cell.number_format = '#,##0 "EUR"'
+                elif col in ('Išpirkimo terminas', 'Išregistravimo data', 'Kitas atkarpos mokėjimas'):
+                    cell.number_format = 'yyyy-mm-dd'
+                elif col == 'Įvykiai (naujausi pirmiausia)':
+                    cell.alignment = Alignment(wrap_text=True, vertical='top')
+        ws.freeze_panes = 'C2'
+        ws.auto_filter.ref = ws.dimensions
+    return buf.getvalue()
+
+
 def render_bonds_page(report_result=None):
     st.title('Obligacijų stebėsena')
     st.caption('Emisijų sąrašas ir sąlygos iš Nasdaq Baltic (statistics/lt/bonds ir emisijų puslapių), papildomai iš Supabase market_issuers; naujienos iš market_news (CRIB). Klasifikacija preliminari.')
@@ -489,15 +525,32 @@ def render_bonds_page(report_result=None):
     if table.empty:
         st.info('Pasirinktais metais susietų emisijų įvykių nerasta.')
         return
-    a,b,c,d = st.columns(4)
-    a.metric('Emisijų lentelėje', len(table))
-    b.metric('Su įvykiais', int((table['Įvykių skaičius'] > 0).sum()))
-    c.metric('Galimo neįvykdymo signalai', int(table['Statusas'].str.contains('🔴', regex=False).sum()))
-    d.metric('Patvirtinti išpirkimai / neįvykdymai', 'Nėra patikimo patvirtinimo')
-    st.caption('Suma ir palūkanos pildomos tik kai aiškiai atpažintos pranešime; ne visi pranešimai turi šiuos duomenis. Skaičiai rodo tik susietus CRIB signalus, ne visos rinkos išpirkimų statistiką. Patvirtinti išpirkimai ir neįvykdymai neskaičiuojami be papildomo šaltinio patikros.')
     search = st.text_input('Ieškoti pagal emitentą arba ISIN')
     if search:
         table = table[table['Emitentas'].astype(str).str.contains(search, case=False, regex=False) | table['ISIN'].str.contains(search, case=False, regex=False)]
+
+    # Galiojanti emisija: yra Nasdaq sąraše, išpirkimo terminas dar nesuėjęs (arba nežinomas) ir neišregistruota.
+    today = pd.Timestamp(date.today())
+    maturity = pd.to_datetime(table['Išpirkimo terminas'], errors='coerce')
+    dereg = pd.to_datetime(table['Išregistravimo data'], errors='coerce')
+    active = ((table['Sąrašas'] != 'Nebėra Nasdaq sąraše')
+              & (maturity.isna() | (maturity >= today))
+              & (dereg.isna() | (dereg >= today)))
+    table.insert(table.columns.get_loc('ISIN') + 1, 'Galioja', active.map({True: 'Taip', False: 'Ne'}))
+
+    def issuer_count(df):
+        return int(df['Emitentas'].fillna('').astype(str).map(norm).replace('', pd.NA).dropna().nunique())
+
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric('Emitentų', issuer_count(table))
+    m2.metric('Emisijų', len(table))
+    m3.metric('Emitentų su galiojančiomis emisijomis', issuer_count(table[active]))
+    m4.metric('Galiojančių emisijų', int(active.sum()))
+    n1, n2, n3 = st.columns(3)
+    n1.metric('Emisijų su įvykiais', int((table['Įvykių skaičius'] > 0).sum()))
+    n2.metric('Galimo neįvykdymo signalai', int(table['Statusas'].str.contains('🔴', regex=False).sum()))
+    n3.metric('Patvirtinti išpirkimai / neįvykdymai', 'Nėra patikimo patvirtinimo')
+    st.caption('Galiojanti emisija – esanti Nasdaq Baltic sąraše, kurios išpirkimo terminas dar nesuėjęs. Skaičiai atitinka lentelę su pritaikytais filtrais ir paieška. Įvykių skaičiai rodo tik susietus CRIB signalus; patvirtinti išpirkimai ir neįvykdymai neskaičiuojami be papildomo šaltinio patikros.')
     def style_row(row):
         s = row['Statusas']
         color = '#f9d6d5' if '🔴' in s else '#fff0bc' if '🟡' in s else '#dcecff' if '🔵' in s else ''
@@ -507,7 +560,8 @@ def render_bonds_page(report_result=None):
     table['Suma'] = pd.to_numeric(table['Suma'], errors='coerce')
     st.dataframe(table.style.apply(style_row, axis=1).format({'Suma': lambda v: '' if pd.isna(v) else f'{v:,.0f} EUR'.replace(',', ' ')}, na_rep=''),
                  use_container_width=True, hide_index=True, height=500)
-    st.download_button('Eksportuoti CSV', table.to_csv(index=False).encode('utf-8-sig'), 'obligaciju_stebesena.csv', 'text/csv')
+    st.download_button('Atsisiųsti Excel', to_excel_bytes(table), f'obligaciju_stebesena_{date.today():%Y%m%d}.xlsx',
+                       'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
     st.subheader('Vienos emisijos įvykių istorija')
     selected_isin = st.selectbox('ISIN', table['ISIN'].tolist())
     for e in sorted(events[selected_isin], key=lambda x: x['date'] if pd.notna(x['date']) else pd.Timestamp.min, reverse=True):
